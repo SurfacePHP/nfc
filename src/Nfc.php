@@ -19,6 +19,11 @@ final class Nfc
         return Native::request('nfc', 'read');
     }
 
+    public static function inspect(): NativeRequest
+    {
+        return Native::request('nfc', 'inspect');
+    }
+
     public static function write(string $text): NativeRequest
     {
         if (trim($text) === '' || strlen($text) > 32_000) {

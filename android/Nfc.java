@@ -40,38 +40,21 @@ public final class Nfc implements SurfacePlugin {
             }
             if (adapter == null || !adapter.isEnabled()) throw new IllegalStateException("NFC disabled or missing");
             if (pending != null) throw new IllegalStateException("Already waiting for a tag");
-            if (!"read".equals(op) && !"write".equals(op)) throw new IllegalArgumentException("Unknown operation");
+            boolean inspect = "inspect".equals(op);
+            if (!inspect && !"read".equals(op) && !"write".equals(op)) throw new IllegalArgumentException("Unknown operation");
             String text = "write".equals(op) ? p.getString("text") : null;
             Handler ui = new Handler(a.getMainLooper());
             adapter.enableReaderMode(a, tag -> ui.post(() -> {
-                if (pending != done) return;
-                stopReader();
+                if (pending != done || busy) return;
+                busy = true;
                 new Thread(() -> {
-                    try (Ndef ndef = Ndef.get(tag)) {
-                        if (ndef == null) throw new IllegalArgumentException("Not an NDEF tag");
-                        ndef.connect();
-                        if (text != null) {
-                            NdefMessage message = new NdefMessage(NdefRecord.createTextRecord("en", text));
-                            if (!ndef.isWritable() || message.getByteArrayLength() > ndef.getMaxSize())
-                                throw new IllegalArgumentException("Tag locked or too small");
-                            ndef.writeNdefMessage(message);
-                            reply(done, true, null);
-                            return;
-                        }
-                        NdefMessage message = ndef.getNdefMessage();
-                        if (message != null) for (NdefRecord r : message.getRecords()) {
-                            if (r.getTnf() != NdefRecord.TNF_WELL_KNOWN || !Arrays.equals(r.getType(), NdefRecord.RTD_TEXT)) continue;
-                            byte[] bytes = r.getPayload();
-                            if (bytes.length == 0 || (bytes[0] & 128) != 0) continue;
-                            int offset = 1 + (bytes[0] & 63);
-                            if (offset <= bytes.length) {
-                                reply(done, new String(bytes, offset, bytes.length - offset, StandardCharsets.UTF_8), null);
-                                return;
-                            }
-                        }
-                        reply(done, null, "No UTF-8 text record");
+                    try {
+                        Object result = transfer(Ndef.get(tag), text, inspect);
+                        ui.post(() -> finish(done, result, null));
+                    } catch (android.nfc.TagLostException lost) {
+                        ui.post(() -> finish(done, null, "Tag lost; hold it closer and retry"));
                     } catch (Exception e) {
-                        reply(done, null, e.toString());
+                        ui.post(() -> finish(done, null, e.toString()));
                     }
                 }).start();
             }), NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B | NfcAdapter.FLAG_READER_NFC_F
@@ -79,27 +62,73 @@ public final class Nfc implements SurfacePlugin {
             pending = done;
             disable = () -> adapter.disableReaderMode(a);
             ui.postDelayed(() -> {
-                if (pending == done) onHostStopped();
+                if (pending == done && !busy) finish(done, null, "No tag detected within 30 seconds");
             }, 30000);
         } catch (Exception error) {
             reply(done, null, error.toString());
         }
     }
+    private static Object transfer(Ndef ndef, String text, boolean inspect) throws Exception {
+        if (ndef == null) {
+            if (inspect) return summary("non-ndef", 0, 0);
+            throw new IllegalArgumentException("Tag detected without NDEF support");
+        }
+        try (Ndef connection = ndef) {
+            if (text != null) {
+                NdefMessage message = new NdefMessage(NdefRecord.createTextRecord("en", text));
+                if (!connection.isWritable() || message.getByteArrayLength() > connection.getMaxSize())
+                    throw new IllegalArgumentException("Tag locked or too small");
+                connection.connect();
+                connection.writeNdefMessage(message);
+                return true;
+            }
+            // Reader mode already read NDEF during discovery. Avoid a second radio round trip.
+            NdefMessage message = connection.getCachedNdefMessage();
+            if (message == null) {
+                connection.connect();
+                message = connection.getNdefMessage();
+            }
+            NdefRecord[] records = message == null ? new NdefRecord[0] : message.getRecords();
+            String kind = records.length == 0 ? "empty" : "other";
+            for (NdefRecord r : records) {
+                if (r.toUri() != null) kind = "uri";
+                if (r.getTnf() != NdefRecord.TNF_WELL_KNOWN || !Arrays.equals(r.getType(), NdefRecord.RTD_TEXT)) continue;
+                byte[] bytes = r.getPayload();
+                if (bytes.length == 0) continue;
+                int offset = 1 + (bytes[0] & 63);
+                if (offset > bytes.length) continue;
+                if (inspect) return summary("text", records.length, bytes.length - offset);
+                return new String(bytes, offset, bytes.length - offset,
+                    (bytes[0] & 128) == 0 ? StandardCharsets.UTF_8 : StandardCharsets.UTF_16);
+            }
+            if (inspect) return summary(kind, records.length, 0);
+            throw new IllegalArgumentException("No NDEF text record (" + kind + ")");
+        }
+    }
+
+    private static JSONObject summary(String kind, int count, int size) throws JSONException {
+        return new JSONObject().put("kind", kind).put("records", count).put("textBytes", size);
+    }
+
+    private boolean busy;
     private Runnable disable;
     private Consumer<JSONObject> pending;
 
-    private void stopReader() {
+    private void finish(Consumer<JSONObject> done, Object result, String error) {
+        if (pending != done) return;
         pending = null;
+        busy = false;
         Runnable stop = disable;
         disable = null;
-        if (stop != null) stop.run();
+        try {
+            stop.run();
+        } finally {
+            reply(done, result, error);
+        }
     }
 
     @Override
     public void onHostStopped() {
-        if (pending != null) {
-            reply(pending, null, "NFC cancelled or timed out");
-            stopReader();
-        }
+        if (pending != null) finish(pending, null, "NFC cancelled");
     }
 }
