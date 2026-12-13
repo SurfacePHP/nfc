@@ -5,6 +5,10 @@
 <p align="center"><strong>Inspect a nearby tag or read and replace NDEF text.</strong></p>
 
 <p align="center">
+  <a href="https://packagist.org/packages/surfacephp/nfc"><img alt="Packagist downloads" src="https://img.shields.io/packagist/dt/surfacephp/nfc?style=flat-square&amp;logo=packagist"></a>
+</p>
+
+<p align="center">
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="src/Nfc.php">PHP API</a> ·
