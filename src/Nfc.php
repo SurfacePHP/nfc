@@ -19,9 +19,9 @@ final class Nfc
         return Native::request('nfc', 'read');
     }
 
-    public static function inspect(): NativeRequest
+    public static function inspect(bool $includeId = false): NativeRequest
     {
-        return Native::request('nfc', 'inspect');
+        return Native::request('nfc', 'inspect', compact('includeId'));
     }
 
     public static function write(string $text): NativeRequest

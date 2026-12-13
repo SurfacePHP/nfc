@@ -10,7 +10,7 @@ use Surface\Nfc\Nfc;
 ```
 
 - `Nfc::available()`
-- `Nfc::inspect()` returns `kind` (`non-ndef`, `empty`, `text`, `uri` or `other`), `records` and `textBytes` without returning tag IDs or content.
+- `Nfc::inspect()` returns `technologies`, `kind` (`non-ndef`, `empty`, `text`, `uri` or `other`), `records` and `textBytes` without returning tag IDs or content. `inspect(includeId: true)` also returns the hexadecimal `uid`, which can be empty or randomized.
 - `Nfc::read()`
 - `Nfc::write(string $text)`
 - `Nfc::cancel()`

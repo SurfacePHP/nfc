@@ -5,6 +5,7 @@ import dev.surfacephp.app.SurfacePlugin;
 import java.util.function.Consumer;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONArray;
 import android.nfc.NfcAdapter;
 import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
@@ -41,6 +42,7 @@ public final class Nfc implements SurfacePlugin {
             if (adapter == null || !adapter.isEnabled()) throw new IllegalStateException("NFC disabled or missing");
             if (pending != null) throw new IllegalStateException("Already waiting for a tag");
             boolean inspect = "inspect".equals(op);
+            boolean includeId = inspect && p.optBoolean("includeId", false);
             if (!inspect && !"read".equals(op) && !"write".equals(op)) throw new IllegalArgumentException("Unknown operation");
             String text = "write".equals(op) ? p.getString("text") : null;
             Handler ui = new Handler(a.getMainLooper());
@@ -50,6 +52,19 @@ public final class Nfc implements SurfacePlugin {
                 new Thread(() -> {
                     try {
                         Object result = transfer(Ndef.get(tag), text, inspect);
+                        if (inspect) {
+                            JSONArray technologies = new JSONArray();
+                            for (String tech : tag.getTechList()) {
+                                technologies.put(tech.substring(tech.lastIndexOf('.') + 1));
+                            }
+                            JSONObject info = (JSONObject) result;
+                            info.put("technologies", technologies);
+                            if (includeId) {
+                                StringBuilder uid = new StringBuilder();
+                                for (byte b : tag.getId()) uid.append(String.format("%02X", b & 255));
+                                info.put("uid", uid.toString());
+                            }
+                        }
                         ui.post(() -> finish(done, result, null));
                     } catch (android.nfc.TagLostException lost) {
                         ui.post(() -> finish(done, null, "Tag lost; hold it closer and retry"));
