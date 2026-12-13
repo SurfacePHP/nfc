@@ -90,9 +90,7 @@ public final class Nfc implements SurfacePlugin {
         }
         try (Ndef connection = ndef) {
             if (text != null) {
-                NdefMessage message = new NdefMessage(NdefRecord.createTextRecord("en", text));
-                if (!connection.isWritable() || message.getByteArrayLength() > connection.getMaxSize())
-                    throw new IllegalArgumentException("Tag locked or too small");
+                NdefMessage message = encode(text, connection.isWritable(), connection.getMaxSize());
                 connection.connect();
                 connection.writeNdefMessage(message);
                 return true;
@@ -103,22 +101,33 @@ public final class Nfc implements SurfacePlugin {
                 connection.connect();
                 message = connection.getNdefMessage();
             }
-            NdefRecord[] records = message == null ? new NdefRecord[0] : message.getRecords();
-            String kind = records.length == 0 ? "empty" : "other";
-            for (NdefRecord r : records) {
-                if (r.toUri() != null) kind = "uri";
-                if (r.getTnf() != NdefRecord.TNF_WELL_KNOWN || !Arrays.equals(r.getType(), NdefRecord.RTD_TEXT)) continue;
-                byte[] bytes = r.getPayload();
-                if (bytes.length == 0) continue;
-                int offset = 1 + (bytes[0] & 63);
-                if (offset > bytes.length) continue;
-                if (inspect) return summary("text", records.length, bytes.length - offset);
-                return new String(bytes, offset, bytes.length - offset,
-                    (bytes[0] & 128) == 0 ? StandardCharsets.UTF_8 : StandardCharsets.UTF_16);
-            }
-            if (inspect) return summary(kind, records.length, 0);
-            throw new IllegalArgumentException("No NDEF text record (" + kind + ")");
+            return decode(message, inspect);
         }
+    }
+
+    static NdefMessage encode(String text, boolean writable, int capacity) {
+        NdefMessage message = new NdefMessage(NdefRecord.createTextRecord("en", text));
+        if (!writable || message.getByteArrayLength() > capacity)
+            throw new IllegalArgumentException("Tag locked or too small");
+        return message;
+    }
+
+    static Object decode(NdefMessage message, boolean inspect) throws JSONException {
+        NdefRecord[] records = message == null ? new NdefRecord[0] : message.getRecords();
+        String kind = records.length == 0 ? "empty" : "other";
+        for (NdefRecord r : records) {
+            if (r.toUri() != null) kind = "uri";
+            if (r.getTnf() != NdefRecord.TNF_WELL_KNOWN || !Arrays.equals(r.getType(), NdefRecord.RTD_TEXT)) continue;
+            byte[] bytes = r.getPayload();
+            if (bytes.length == 0) continue;
+            int offset = 1 + (bytes[0] & 63);
+            if (offset > bytes.length) continue;
+            if (inspect) return summary("text", records.length, bytes.length - offset);
+            return new String(bytes, offset, bytes.length - offset,
+                (bytes[0] & 128) == 0 ? StandardCharsets.UTF_8 : StandardCharsets.UTF_16);
+        }
+        if (inspect) return summary(kind, records.length, 0);
+        throw new IllegalArgumentException("No NDEF text record (" + kind + ")");
     }
 
     private static JSONObject summary(String kind, int count, int size) throws JSONException {
