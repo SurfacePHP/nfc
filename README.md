@@ -25,6 +25,10 @@ composer require surfacephp/nfc
 
 Rebuild your Android app (API 33+).
 
+The iOS development backend requires an NFC-capable iPhone and the NDEF
+reader entitlement in the provisioning profile and signed application.
+`inspect(includeId: true)` is unavailable in NDEF sessions.
+
 ## Usage
 
 Start a foreground scan, then present a tag within 30 seconds:
