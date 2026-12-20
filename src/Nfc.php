@@ -9,6 +9,12 @@ use Surface\NativeRequest;
 
 final class Nfc
 {
+    /** Android: ask the user to enable NFC and return its state on return. */
+    public static function requestEnable(): NativeRequest
+    {
+        return Native::request('nfc', 'requestEnable');
+    }
+
     public static function available(): NativeRequest
     {
         return Native::request('nfc', 'available');

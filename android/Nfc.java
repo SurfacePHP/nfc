@@ -1,6 +1,8 @@
 package dev.surfacephp.plugins.nfc;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.provider.Settings;
 import dev.surfacephp.app.SurfacePlugin;
 import java.util.function.Consumer;
 import org.json.JSONException;
@@ -15,6 +17,19 @@ import java.util.Arrays;
 import java.nio.charset.StandardCharsets;
 
 public final class Nfc implements SurfacePlugin {
+    private static final int ENABLE = 0x6e21;
+    private Consumer<JSONObject> enabling;
+    private NfcAdapter requested;
+
+    @Override public void onActivityResult(int code, int result, Intent data) {
+        if (code != ENABLE || enabling == null) return;
+        Consumer<JSONObject> done = enabling;
+        NfcAdapter adapter = requested;
+        enabling = null;
+        requested = null;
+        reply(done, adapter.isEnabled(), null);
+    }
+
     private static void reply(Consumer<JSONObject> done, Object value, String error) {
         try {
             JSONObject response = new JSONObject().put("ok", error == null);
@@ -30,6 +45,21 @@ public final class Nfc implements SurfacePlugin {
     public void call(Activity a, String op, JSONObject p, Consumer<JSONObject> done) {
         try {
             NfcAdapter adapter = NfcAdapter.getDefaultAdapter(a);
+            if ("requestEnable".equals(op)) {
+                if (adapter == null || adapter.isEnabled()) {
+                    reply(done, adapter != null, null);
+                    return;
+                }
+                if (enabling != null || pending != null) throw new IllegalStateException("NFC busy");
+                try {
+                    a.startActivityForResult(new Intent(Settings.Panel.ACTION_NFC), ENABLE);
+                } catch (android.content.ActivityNotFoundException missingPanel) {
+                    a.startActivityForResult(new Intent(Settings.ACTION_NFC_SETTINGS), ENABLE);
+                }
+                requested = adapter;
+                enabling = done;
+                return;
+            }
             if ("available".equals(op)) {
                 reply(done, adapter != null && adapter.isEnabled(), null);
                 return;
