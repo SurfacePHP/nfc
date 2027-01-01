@@ -15,6 +15,7 @@
     "extra": {
         "surfacephp": {
             "plugin": "nfc",
+            "desktopPlatforms": [],
             "android": {
                 "class": "dev.surfacephp.plugins.nfc.Nfc",
                 "sources": "android",

@@ -13,21 +13,36 @@ import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
 import android.nfc.tech.Ndef;
 import android.os.Handler;
+import android.os.Looper;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicReference;
 import java.nio.charset.StandardCharsets;
 
 public final class Nfc implements SurfacePlugin {
-    private static final int ENABLE = 0x6e21;
+    private static int serial;
+    private int settingsCode;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable settingsTimeout = () -> finishSettings(false, "NFC settings timed out");
     private Consumer<JSONObject> enabling;
     private NfcAdapter requested;
+    private Reader reader;
 
     @Override public void onActivityResult(int code, int result, Intent data) {
-        if (code != ENABLE || enabling == null) return;
+        if (code != settingsCode || enabling == null) return;
+        try {
+            finishSettings(requested.isEnabled(), null);
+        } catch (RuntimeException unavailable) {
+            finishSettings(false, "NFC settings unavailable");
+        }
+    }
+
+    private void finishSettings(boolean enabled, String error) {
+        if (enabling == null) return;
         Consumer<JSONObject> done = enabling;
-        NfcAdapter adapter = requested;
+        ui.removeCallbacks(settingsTimeout);
         enabling = null;
         requested = null;
-        reply(done, adapter.isEnabled(), null);
+        reply(done, enabled, error);
     }
 
     private static void reply(Consumer<JSONObject> done, Object value, String error) {
@@ -44,84 +59,125 @@ public final class Nfc implements SurfacePlugin {
     @Override
     public void call(Activity a, String op, JSONObject p, Consumer<JSONObject> done) {
         try {
+            if ("cancel".equals(op)) {
+                onHostStopped();
+                reply(done, true, null);
+                return;
+            }
             NfcAdapter adapter = NfcAdapter.getDefaultAdapter(a);
             if ("requestEnable".equals(op)) {
+                if (enabling != null || reader != null) throw new IllegalStateException("NFC busy");
                 if (adapter == null || adapter.isEnabled()) {
                     reply(done, adapter != null, null);
                     return;
                 }
-                if (enabling != null || pending != null) throw new IllegalStateException("NFC busy");
-                try {
-                    a.startActivityForResult(new Intent(Settings.Panel.ACTION_NFC), ENABLE);
-                } catch (android.content.ActivityNotFoundException missingPanel) {
-                    a.startActivityForResult(new Intent(Settings.ACTION_NFC_SETTINGS), ENABLE);
-                }
+                settingsCode = 0x7800 | (++serial & 0xff);
                 requested = adapter;
                 enabling = done;
+                ui.postDelayed(settingsTimeout, 120_000);
+                try {
+                    a.startActivityForResult(new Intent(Settings.Panel.ACTION_NFC), settingsCode);
+                } catch (android.content.ActivityNotFoundException missingPanel) {
+                    a.startActivityForResult(new Intent(Settings.ACTION_NFC_SETTINGS), settingsCode);
+                }
                 return;
             }
             if ("available".equals(op)) {
                 reply(done, adapter != null && adapter.isEnabled(), null);
                 return;
             }
-            if ("cancel".equals(op)) {
-                onHostStopped();
-                reply(done, true, null);
-                return;
-            }
-            if (adapter == null || !adapter.isEnabled()) throw new IllegalStateException("NFC disabled or missing");
-            if (pending != null) throw new IllegalStateException("Already waiting for a tag");
             boolean inspect = "inspect".equals(op);
+            if (inspect && p.has("includeId") && !(p.opt("includeId") instanceof Boolean))
+                throw new IllegalArgumentException("includeId must be a boolean");
             boolean includeId = inspect && p.optBoolean("includeId", false);
             if (!inspect && !"read".equals(op) && !"write".equals(op)) throw new IllegalArgumentException("Unknown operation");
-            String text = "write".equals(op) ? p.getString("text") : null;
-            Handler ui = new Handler(a.getMainLooper());
-            adapter.enableReaderMode(a, tag -> ui.post(() -> {
-                if (pending != done || busy) return;
-                busy = true;
-                new Thread(() -> {
-                    try {
-                        Object result = transfer(Ndef.get(tag), text, inspect);
-                        if (inspect) {
-                            JSONArray technologies = new JSONArray();
-                            for (String tech : tag.getTechList()) {
-                                technologies.put(tech.substring(tech.lastIndexOf('.') + 1));
-                            }
-                            JSONObject info = (JSONObject) result;
-                            info.put("technologies", technologies);
-                            if (includeId) {
-                                StringBuilder uid = new StringBuilder();
-                                for (byte b : tag.getId()) uid.append(String.format("%02X", b & 255));
-                                info.put("uid", uid.toString());
-                            }
-                        }
-                        ui.post(() -> finish(done, result, null));
-                    } catch (android.nfc.TagLostException lost) {
-                        ui.post(() -> finish(done, null, "Tag lost; hold it closer and retry"));
-                    } catch (Exception e) {
-                        ui.post(() -> finish(done, null, e.toString()));
-                    }
-                }).start();
-            }), NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B | NfcAdapter.FLAG_READER_NFC_F
-                | NfcAdapter.FLAG_READER_NFC_V, null);
-            pending = done;
-            disable = () -> adapter.disableReaderMode(a);
-            ui.postDelayed(() -> {
-                if (pending == done && !busy) finish(done, null, "No tag detected within 30 seconds");
-            }, 30000);
+            if ("write".equals(op) && (!(p.opt("text") instanceof String) || p.getString("text").trim().isEmpty()
+                    || p.getString("text").getBytes(StandardCharsets.UTF_8).length > 32_000))
+                throw new IllegalArgumentException("Invalid NFC text");
+            if (adapter == null || !adapter.isEnabled()) throw new IllegalStateException("NFC disabled or missing");
+            if (enabling != null || reader != null) throw new IllegalStateException("NFC busy");
+            Reader session = new Reader(a, adapter, done, "write".equals(op) ? p.getString("text") : null,
+                inspect, includeId);
+            reader = session;
+            session.start();
         } catch (Exception error) {
-            reply(done, null, error.toString());
+            if (enabling == done) finishSettings(false, "NFC settings unavailable");
+            else if (reader != null && reader.done == done) reader.finish(null, "NFC reader unavailable");
+            else reply(done, null, error.toString());
         }
     }
-    private static Object transfer(Ndef ndef, String text, boolean inspect) throws Exception {
-        if (ndef == null) {
-            if (inspect) return summary("non-ndef", 0, 0);
-            throw new IllegalArgumentException("Tag detected without NDEF support");
+
+    private final class Reader {
+        final Activity owner;
+        final NfcAdapter adapter;
+        final Consumer<JSONObject> done;
+        final String text;
+        final boolean inspect, includeId;
+        final AtomicReference<Ndef> active = new AtomicReference<>();
+        boolean busy;
+        volatile boolean cancelled;
+        final Runnable timeout = () -> finish(null, busy ? "NFC transfer timed out" : "No tag detected within 30 seconds");
+
+        Reader(Activity owner, NfcAdapter adapter, Consumer<JSONObject> done, String text,
+               boolean inspect, boolean includeId) {
+            this.owner = owner;
+            this.adapter = adapter;
+            this.done = done;
+            this.text = text;
+            this.inspect = inspect;
+            this.includeId = includeId;
         }
-        try (Ndef connection = ndef) {
+
+        void start() {
+            ui.postDelayed(timeout, 30_000);
+            adapter.enableReaderMode(owner, tag -> ui.post(() -> {
+                if (reader != this || busy) return;
+                busy = true;
+                new Thread(() -> handle(tag), "Surface NFC").start();
+            }), NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B | NfcAdapter.FLAG_READER_NFC_F
+                | NfcAdapter.FLAG_READER_NFC_V, null);
+        }
+
+        void handle(android.nfc.Tag tag) {
+            try {
+                Object result;
+                try {
+                    result = transfer(Ndef.get(tag));
+                } finally {
+                    closeConnection();
+                }
+                if (inspect) {
+                    JSONArray technologies = new JSONArray();
+                    for (String tech : tag.getTechList()) {
+                        technologies.put(tech.substring(tech.lastIndexOf('.') + 1));
+                    }
+                    JSONObject info = (JSONObject) result;
+                    info.put("technologies", technologies);
+                    if (includeId) {
+                        StringBuilder uid = new StringBuilder();
+                        for (byte b : tag.getId()) uid.append(String.format("%02X", b & 255));
+                        info.put("uid", uid.toString());
+                    }
+                }
+                ui.post(() -> finish(result, null));
+            } catch (android.nfc.TagLostException lost) {
+                ui.post(() -> finish(null, "Tag lost; hold it closer and retry"));
+            } catch (Exception e) {
+                ui.post(() -> finish(null, e.toString()));
+            }
+        }
+
+        Object transfer(Ndef connection) throws Exception {
+            if (connection == null) {
+                if (inspect) return summary("non-ndef", 0, 0);
+                throw new IllegalArgumentException("Tag detected without NDEF support");
+            }
+            active.set(connection);
+            if (cancelled) throw new InterruptedException();
             if (text != null) {
                 NdefMessage message = encode(text, connection.isWritable(), connection.getMaxSize());
                 connection.connect();
+                if (cancelled) throw new InterruptedException();
                 connection.writeNdefMessage(message);
                 return true;
             }
@@ -129,9 +185,28 @@ public final class Nfc implements SurfacePlugin {
             NdefMessage message = connection.getCachedNdefMessage();
             if (message == null) {
                 connection.connect();
+                if (cancelled) throw new InterruptedException();
                 message = connection.getNdefMessage();
             }
             return decode(message, inspect);
+        }
+
+        // Closing an NDEF connection from another thread cancels outstanding radio I/O.
+        void closeConnection() {
+            Ndef open = active.getAndSet(null);
+            if (open != null) {
+                try { open.close(); } catch (Exception ignored) {}
+            }
+        }
+
+        void finish(Object result, String error) {
+            if (reader != this) return;
+            reader = null;
+            cancelled = true;
+            ui.removeCallbacks(timeout);
+            closeConnection();
+            try { adapter.disableReaderMode(owner); } catch (RuntimeException ignored) {}
+            reply(done, result, error);
         }
     }
 
@@ -164,25 +239,13 @@ public final class Nfc implements SurfacePlugin {
         return new JSONObject().put("kind", kind).put("records", count).put("textBytes", size);
     }
 
-    private boolean busy;
-    private Runnable disable;
-    private Consumer<JSONObject> pending;
-
-    private void finish(Consumer<JSONObject> done, Object result, String error) {
-        if (pending != done) return;
-        pending = null;
-        busy = false;
-        Runnable stop = disable;
-        disable = null;
-        try {
-            stop.run();
-        } finally {
-            reply(done, result, error);
-        }
-    }
-
     @Override
     public void onHostStopped() {
-        if (pending != null) finish(pending, null, "NFC cancelled");
+        if (reader != null) reader.finish(null, "NFC cancelled");
+    }
+
+    @Override public void onHostDestroyed() {
+        finishSettings(false, "NFC host destroyed");
+        onHostStopped();
     }
 }
